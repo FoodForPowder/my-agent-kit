@@ -1,0 +1,50 @@
+:root {
+  color-scheme: light;
+  font: 16px/1.5 system-ui, sans-serif;
+  color: #172635;
+  background: #f3f6f9;
+  --border: #d7dfe7;
+  --accent: #185383;
+}
+
+body { margin: 0; }
+.shell { max-width: 76rem; margin-inline: auto; padding-inline: clamp(1rem, 4vw, 3rem); }
+header { background: #fff; border-bottom: 1px solid var(--border); }
+.product { margin: 0; padding-block: 1.4rem .8rem; font-size: 1.35rem; font-weight: 650; }
+nav a {
+  display: inline-block;
+  padding: .5rem .15rem .65rem;
+  color: var(--accent);
+  border-bottom: 3px solid var(--accent);
+  text-decoration: none;
+  font-weight: 650;
+}
+main { padding-block: 1.5rem 3rem; }
+.search { display: grid; gap: .35rem; width: min(100%, 16rem); margin-bottom: 1.25rem; }
+label { font-size: .9rem; font-weight: 600; }
+input {
+  min-width: 0;
+  padding: .55rem .7rem;
+  border: 1px solid #9caebb;
+  border-radius: .4rem;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+}
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+#status { background: #fff; border: 1px solid var(--border); border-radius: .5rem; padding: 1rem; }
+.table-area { overflow-x: auto; background: #fff; border: 1px solid var(--border); border-radius: .5rem; }
+table { width: 100%; border-collapse: collapse; text-align: left; font-size: .9375rem; }
+th, td { padding: .8rem 1rem; vertical-align: top; }
+thead { color: #42586b; background: #f8fafc; }
+tbody tr { border-top: 1px solid var(--border); }
+tbody th[scope="rowgroup"] { color: #294d6a; background: #eaf1f8; padding-block: .45rem; }
+tbody.without-project th[scope="rowgroup"] { color: #42586b; background: #f3f5f7; }
+tbody + tbody.without-project tr:first-child { border-top: 2px solid #9caebb; }
+tbody th[scope="row"] { min-width: 8rem; overflow-wrap: anywhere; font-weight: 600; }
+td:nth-last-child(-n+2), .ports { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ports div + div { margin-top: .25rem; }
+.state { display: inline-flex; align-items: center; gap: .45rem; white-space: nowrap; }
+.state::before { content: ''; width: .5rem; height: .5rem; border-radius: 50%; background: #436da0; }
+.state[data-state="running"]::before { background: #218151; }
+.state[data-state="paused"]::before { background: #ad650d; }
