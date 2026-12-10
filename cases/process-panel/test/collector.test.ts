@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer, type ServerResponse } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startCollector } from '../src/collector.ts';
 import { openDocker } from '../src/docker.ts';
-import type { Snapshot } from '../src/api.ts';
+import type { History, Snapshot } from '../src/api.ts';
 
 const id = 'a'.repeat(64);
 const removedId = 'b'.repeat(64);
@@ -23,18 +26,45 @@ const container = {
   } },
 };
 
-async function setup(t: TestContext, initialContainers = [container], initiallyOnline = true) {
+type FixtureContainer = typeof container & { State: { StartedAt?: string; FinishedAt?: string } };
+
+async function setup(t: TestContext, initialContainers: FixtureContainer[] = [container], initiallyOnline = true,
+  persistence: { historyPath?: string; now?: () => number } = {}) {
   const engine = {
     containers: initialContainers, online: initiallyOnline, removedDuringList: false, availabilityChecks: 0,
     cpu: '2.10%', memory: '85MiB / 4GiB',
   };
   const listeners = new Set<ServerResponse>();
+  const events: { time: bigint; line: string }[] = [];
+
+  function eventTime(value: string | null) {
+    if (!value) return null;
+    const match = /^(\d+)\.(\d{9})$/.exec(value);
+    return match ? BigInt(match[1]) * 1_000_000_000n + BigInt(match[2]) : BigInt(Date.parse(value)) * 1_000_000n;
+  }
+
+  function queueEvent(type: string, action: string, time: bigint, attributes = {}) {
+    const actor = JSON.stringify({ ID: id, Attributes: attributes });
+    const line = `{"Type":"${type}","Action":"${action}","Actor":${actor},"timeNano":${time}}\n`;
+    events.push({ time, line });
+    if (events.length > 256) events.shift();
+    if (engine.online) {
+      for (const listener of listeners) listener.write(line);
+    }
+  }
+
+  function queueHistory(action: string, time: bigint, attributes = {}) {
+    queueEvent('container', action, time, {
+      name: 'demo-web-1', 'com.docker.compose.project': 'demo', ...attributes,
+    });
+  }
   const fixture = createServer((request, response) => {
     if (!engine.online) {
       response.writeHead(503).end();
       return;
     }
-    switch (request.url) {
+    const url = new URL(request.url!, 'http://fixture');
+    switch (url.pathname) {
       case '/ls': {
         const ids = engine.containers.map(item => item.Id);
         if (engine.removedDuringList) ids.push(removedId);
@@ -49,11 +79,20 @@ async function setup(t: TestContext, initialContainers = [container], initiallyO
       case '/stats':
         response.end(JSON.stringify({ Container: id, CPUPerc: engine.cpu, MemUsage: engine.memory }) + '\n');
         break;
-      case '/events':
+      case '/events': {
+        const since = eventTime(url.searchParams.get('since'));
+        const until = eventTime(url.searchParams.get('until'));
         response.writeHead(200).flushHeaders();
-        listeners.add(response);
-        response.on('close', () => listeners.delete(response));
+        for (const event of events) {
+          if (since !== null && event.time >= since && (until === null || event.time <= until)) response.write(event.line);
+        }
+        if (until !== null) response.end();
+        else {
+          listeners.add(response);
+          response.on('close', () => listeners.delete(response));
+        }
         break;
+      }
       default: response.writeHead(404).end();
     }
   }).listen(0, '127.0.0.1');
@@ -61,21 +100,33 @@ async function setup(t: TestContext, initialContainers = [container], initiallyO
   t.after(() => { fixture.closeAllConnections(); fixture.close(); });
   const address = fixture.address();
   assert(address && typeof address !== 'string');
-  const panel = await startCollector({
-    port: 0,
-    connect: signal => openDocker(signal, {
-      executable: process.execPath,
-      args: [fileURLToPath(new URL('./docker-fixture.mjs', import.meta.url))],
-      env: { ...process.env, FIXTURE_ENGINE: `http://127.0.0.1:${address.port}` },
-    }),
-  });
-  t.after(() => panel.close());
+  const engineUrl = `http://127.0.0.1:${address.port}`;
+  async function startPanel() {
+    const panel = await startCollector({
+      ...persistence,
+      port: 0,
+      connect: signal => openDocker(signal, {
+        executable: process.execPath,
+        args: [fileURLToPath(new URL('./docker-fixture.mjs', import.meta.url))],
+        env: { ...process.env, FIXTURE_ENGINE: engineUrl },
+      }),
+    });
+    t.after(panel.close);
+    return { url: `http://127.0.0.1:${panel.port}`, close: panel.close };
+  }
   return {
-    url: `http://127.0.0.1:${panel.port}`,
+    ...await startPanel(),
+    startPanel,
     engine,
     async emit(action: string, type = 'container') {
       while (listeners.size === 0) await delay(20, undefined, { signal: t.signal });
-      for (const listener of listeners) listener.write(JSON.stringify({ Type: type, Action: action, id }) + '\n');
+      queueEvent(type, action, BigInt(Date.now()) * 1_000_000n);
+    },
+    queueEvent,
+    queueHistory,
+    async emitHistory(action: string, time: bigint, attributes = {}) {
+      while (listeners.size === 0) await delay(20, undefined, { signal: t.signal });
+      queueHistory(action, time, attributes);
     },
     disconnect() {
       engine.online = false;
@@ -216,4 +267,153 @@ test('HTTP refreshes CPU and memory on the next five-second sample', { timeout: 
   engine.memory = '0B / 0B';
   const missing = await next(value => value.containers[0]?.resources?.cpuPercent === null);
   assert.deepEqual(missing.containers[0].resources, { cpuPercent: null, memoryMiB: null });
+});
+
+async function getHistory(t: TestContext, url: string): Promise<History> {
+  const response = await fetch(`${url}/api/history`, { signal: t.signal });
+  assert.equal(response.status, 200);
+  return response.json();
+}
+
+async function waitForHistory(t: TestContext, url: string, matches: (history: History) => boolean) {
+  while (true) {
+    const history = await getHistory(t, url);
+    if (matches(history)) return history;
+    await delay(20, undefined, { signal: t.signal });
+  }
+}
+
+test('HTTP history shows a short completed run collected with no HTTP client', { timeout: 10_000 }, async t => {
+  const { url, emitHistory } = await setup(t, []);
+  const now = BigInt(Date.now()) * 1_000_000n;
+  await emitHistory('start', now + 321n);
+  await emitHistory('oom', now + 322n);
+  await emitHistory('die', now + 323n, { exitCode: '137' });
+
+  const { runs, gaps } = await waitForHistory(t, url, history => history.runs.length > 0);
+  assert.deepEqual(runs, [{
+    containerId: id, name: 'demo-web-1', project: 'demo',
+    startedAt: new Date(Number(now / 1_000_000n)).toISOString(),
+    finishedAt: new Date(Number(now / 1_000_000n)).toISOString(),
+    finishedAtEstimated: false, exitCode: 137, oomKilled: true,
+  }]);
+  assert.deepEqual(gaps, []);
+});
+
+test('HTTP retains recent history and the last confirmed list after a collector restart', { timeout: 10_000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'process-panel-test-'));
+  let panel: Awaited<ReturnType<typeof setup>> | undefined;
+  let restarted: Awaited<ReturnType<Awaited<ReturnType<typeof setup>>['startPanel']>> | undefined;
+  t.after(async () => {
+    panel?.close();
+    restarted?.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const base = Date.now();
+  let time = base;
+  panel = await setup(t, [{ ...container, Id: removedId }], true, {
+    historyPath: join(directory, 'history.sqlite'), now: () => time,
+  });
+  const next = await updates(t, panel.url);
+  await next(value => value.dockerAvailable && value.containers.length === 1);
+
+  const first = BigInt(base) * 1_000_000n;
+  await panel.emitHistory('start', first + 1n);
+  await panel.emitHistory('die', first + 2n, { exitCode: '42' });
+  const recent = first + 86_400_000_000_000n;
+  await panel.emitHistory('start', recent + 1n);
+  await panel.emitHistory('die', recent + 2n, { exitCode: '17' });
+  await waitForHistory(t, panel.url, value => value.runs.length === 2);
+  const latest = await next(value => value.dockerAvailable);
+
+  panel.disconnect();
+  panel.close();
+  time = base + 7 * 86_400_000;
+  restarted = await panel.startPanel();
+  const nextAfterRestart = await updates(t, restarted.url);
+  const stale = await nextAfterRestart(() => true);
+  assert.equal(stale.dockerAvailable, false);
+  assert.equal(stale.containerListUpdatedAt, latest.containerListUpdatedAt);
+  assert.equal(stale.containers[0]?.container.id, removedId);
+  assert.equal(stale.containers[0]?.resources, null);
+  const history = await getHistory(t, restarted.url);
+  assert.deepEqual(history.runs.map(run => run.exitCode), [17, 42]);
+
+  time++;
+  assert.deepEqual((await getHistory(t, restarted.url)).runs.map(run => run.exitCode), [17]);
+});
+
+test('HTTP recovers missed events and replays the cursor without duplicating a run', { timeout: 10_000 }, async t => {
+  const panel = await setup(t, []);
+  const next = await updates(t, panel.url);
+  await next(value => value.dockerAvailable);
+
+  const first = BigInt(Date.now()) * 1_000_000n;
+  await panel.emitHistory('start', first + 1n);
+  await panel.emitHistory('die', first + 2n, { exitCode: '21' });
+  await waitForHistory(t, panel.url, value => value.runs.length === 1);
+  panel.disconnect();
+  await next(value => !value.dockerAvailable);
+
+  panel.queueHistory('start', first + 3n);
+  panel.queueHistory('die', first + 4n, { exitCode: '22' });
+  panel.queueHistory('start', first + 5n);
+  panel.engine.containers = [container];
+  panel.engine.online = true;
+  await next(value => value.dockerAvailable && value.containers.length === 1);
+
+  const history = await getHistory(t, panel.url);
+  assert.deepEqual(history.runs.map(run => run.exitCode), [22, 21]);
+  assert.deepEqual(history.gaps, []);
+});
+
+test('HTTP reports a history gap and an unknown result after Docker loses the cursor', { timeout: 10_000 }, async t => {
+  const startedAt = new Date(Date.now() - 20_000).toISOString();
+  const panel = await setup(t, [{ ...container, State: { Status: 'running', StartedAt: startedAt } }]);
+  const next = await updates(t, panel.url);
+  const initial = await next(value => value.dockerAvailable && value.containers.length === 1);
+  await panel.emit('rename');
+  const current = await next(value => value.containerListUpdatedAt !== initial.containerListUpdatedAt);
+  panel.disconnect();
+  const stale = await next(value => !value.dockerAvailable);
+  assert.equal(stale.containerListUpdatedAt, current.containerListUpdatedAt);
+
+  const firstRetained = BigInt(Date.now()) * 1_000_000n;
+  for (let index = 0n; index < 256n; index++) panel.queueEvent('image', 'pull', firstRetained + index);
+  panel.engine.containers = [];
+  panel.engine.online = true;
+  await next(value => value.dockerAvailable && value.containers.length === 0);
+
+  const { gaps, runs } = await getHistory(t, panel.url);
+  assert.equal(gaps.length, 1);
+  assert(gaps[0].startedAt <= current.containerListUpdatedAt!);
+  assert.equal(gaps[0].finishedAt, new Date(Number(firstRetained / 1_000_000n)).toISOString());
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].startedAt, startedAt);
+  assert.equal(runs[0].finishedAtEstimated, true);
+  assert.equal(runs[0].exitCode, null);
+  assert.equal(runs[0].oomKilled, false);
+});
+
+test('HTTP keeps an inspected run when a later start survives a recovery gap', { timeout: 10_000 }, async t => {
+  const startedAt = new Date(Date.now() - 20_000).toISOString();
+  const panel = await setup(t, [{ ...container, State: { Status: 'running', StartedAt: startedAt } }]);
+  const next = await updates(t, panel.url);
+  await next(value => value.dockerAvailable);
+  panel.disconnect();
+  await next(value => !value.dockerAvailable);
+
+  const firstRetained = BigInt(Date.now()) * 1_000_000n;
+  panel.queueHistory('start', firstRetained + 51n);
+  panel.queueHistory('die', firstRetained + 52n, { exitCode: '8' });
+  panel.engine.containers = [];
+  panel.engine.online = true;
+  await next(value => value.dockerAvailable && value.containers.length === 0);
+
+  const { runs, gaps } = await getHistory(t, panel.url);
+  assert.equal(gaps.length, 1);
+  assert.deepEqual(runs.map(run => [run.startedAt, run.exitCode]), [
+    [new Date(Number(firstRetained / 1_000_000n)).toISOString(), 8],
+    [startedAt, null],
+  ]);
 });

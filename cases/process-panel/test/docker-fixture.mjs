@@ -12,7 +12,12 @@ if (targetFlag !== '--host' || target !== endpoint) process.exit(1);
 
 const engine = process.env.FIXTURE_ENGINE;
 if (args[0] === 'events') {
-  const response = await fetch(`${engine}/events`);
+  const url = new URL(`${engine}/events`);
+  for (const name of ['since', 'until']) {
+    const index = args.indexOf(`--${name}`);
+    if (index >= 0) url.searchParams.set(name, args[index + 1]);
+  }
+  const response = await fetch(url);
   if (!response.ok) process.exit(1);
   const filters = args.filter((arg, index) => arg.startsWith('type=') && args[index - 1] === '--filter');
   const lines = createInterface({ input: Readable.fromWeb(response.body), crlfDelay: Infinity });

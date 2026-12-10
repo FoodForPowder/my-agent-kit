@@ -1,7 +1,8 @@
 import { createServer, type ServerResponse } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { SNAPSHOT_PATH, type Container, type Resources, type Snapshot } from './api.ts';
-import { openDocker } from './docker.ts';
+import { HISTORY_PATH, SNAPSHOT_PATH, type Container, type Resources, type Snapshot } from './api.ts';
+import { eventTimestamp, openDocker, type DockerEvent } from './docker.ts';
+import { openHistory } from './history.ts';
 
 export const PORT = 18765;
 export const PANEL_URL = `http://localhost:${PORT}`;
@@ -12,14 +13,24 @@ export const SHUTDOWN_PATH = '/api/shutdown';
 
 interface CollectorOptions {
   port?: number;
+  historyPath?: string;
+  now?: () => number;
   connect?: (signal: AbortSignal) => ReturnType<typeof openDocker>;
   assets?: Readonly<Record<string, { body: Uint8Array; contentType: string }>>;
 }
 
-export async function startCollector({ port = PORT, connect = openDocker, assets = {} }: CollectorOptions = {}) {
+export async function startCollector({
+  port = PORT, historyPath = ':memory:', now = Date.now, connect = openDocker, assets = {},
+}: CollectorOptions = {}) {
+  const history = openHistory(historyPath, now);
   const lifetime = new AbortController();
   const clients = new Set<ServerResponse>();
-  let snapshot: Snapshot = { dockerAvailable: false, containerListUpdatedAt: null, containers: [] };
+  const saved = history.latestSnapshot();
+  let snapshot: Snapshot = {
+    dockerAvailable: false,
+    containerListUpdatedAt: saved?.updatedAt ?? null,
+    containers: saved?.containers.map(container => ({ container, resources: null })) ?? [],
+  };
 
   function send(response: ServerResponse) {
     // Drop a stalled connection so it can reconnect to the current snapshot.
@@ -39,12 +50,15 @@ export async function startCollector({ port = PORT, connect = openDocker, assets
       let resourceTimer: ReturnType<typeof setInterval> | undefined;
       let containers: Container[] = [];
       let measurements = new Map<string, Resources>();
-      const since = new Date().toISOString();
+      const checkpoint = history.cursor();
+      const lastList = snapshot.containerListUpdatedAt;
+      const since = checkpoint ? eventTimestamp(checkpoint.time) : lastList ?? new Date(now()).toISOString();
       try {
         const docker = await connect(signal);
         let measuring = false;
         let refreshing = false;
         let refreshPending = false;
+        let firstList = true;
 
         function publishOnline(containerListUpdatedAt: string | null) {
           publish({ dockerAvailable: true, containerListUpdatedAt, containers: containers.map(container => ({
@@ -81,14 +95,22 @@ export async function startCollector({ port = PORT, connect = openDocker, assets
           try {
             while (refreshPending && !signal.aborted) {
               refreshPending = false;
+              const listStartedAt = BigInt(now()) * 1_000_000n;
               const next = await docker.list();
               if (signal.aborted) return;
-              containers = next;
+              const captured = now();
+              if (firstList) {
+                history.reconcile(next, listStartedAt, BigInt(captured) * 1_000_000n);
+                firstList = false;
+              }
+              containers = next.map(item => item.container);
               const activeIds = new Set(containers.map(container => container.id));
               for (const id of measurements.keys()) {
                 if (!activeIds.has(id)) measurements.delete(id);
               }
-              publishOnline(new Date().toISOString());
+              const updatedAt = new Date(captured).toISOString();
+              history.saveSnapshot(containers, updatedAt);
+              publishOnline(updatedAt);
               if (!resourceTimer) {
                 void measure();
                 resourceTimer = setInterval(measure, 5_000);
@@ -101,7 +123,42 @@ export async function startCollector({ port = PORT, connect = openDocker, assets
           }
         }
 
-        await Promise.all([docker.watch(since, refresh), refresh()]);
+        let pending: DockerEvent[] | undefined = [];
+        const watch = docker.watch(since, event => {
+          if (pending) {
+            pending.push(event);
+            return;
+          }
+          history.record(event);
+          if (event.type === 'container' || event.type === 'network') void refresh();
+        }).finally(() => connection.abort());
+
+        async function establish() {
+          const wallTime = BigInt(now()) * 1_000_000n;
+          const cutoff = checkpoint && checkpoint.time > wallTime ? checkpoint.time : wallTime;
+          // Keep the live stream open while fetching its finite, overlapping replay.
+          const replay = lastList || checkpoint
+            ? await docker.replay(since, eventTimestamp(cutoff)).catch(() => [])
+            : [];
+          if (signal.aborted) return;
+          const observed = [...replay, ...(pending ?? [])].sort((a, b) => {
+            if (a.timeNano < b.timeNano) return -1;
+            return a.timeNano > b.timeNano ? 1 : 0;
+          });
+          pending = undefined;
+          const gap = Boolean(lastList || checkpoint)
+            && !observed.some(event => event.timeNano === checkpoint?.time && event.key === checkpoint.key);
+          if (gap) {
+            // Docker's bounded journal no longer proves continuity with this collector.
+            const start = checkpoint?.time ?? BigInt(Date.parse(lastList!)) * 1_000_000n;
+            const firstAfterGap = observed.find(event => event.timeNano > start);
+            history.recordGap(start, firstAfterGap?.timeNano ?? cutoff);
+          }
+          for (const event of observed) history.record(event, !gap);
+          await refresh();
+        }
+
+        await Promise.all([watch, establish()]);
       } catch {
         // A missing CLI, engine or event stream is retried in the fixed context.
       } finally {
@@ -137,6 +194,10 @@ export async function startCollector({ port = PORT, connect = openDocker, assets
       response.writeHead(204, { [CONTROL_HEADER]: CONTROL_VERSION }).end(close);
       return;
     }
+    if (request.method === 'GET' && request.url === HISTORY_PATH) {
+      response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(history.read()));
+      return;
+    }
     if (request.method === 'GET' && request.url === SNAPSHOT_PATH) {
       response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
       clients.add(response);
@@ -153,7 +214,10 @@ export async function startCollector({ port = PORT, connect = openDocker, assets
   });
 
   function close() {
+    if (lifetime.signal.aborted) return;
     lifetime.abort();
+    clearInterval(pruneTimer);
+    history.close();
     server.close();
     server.closeAllConnections();
   }
@@ -164,10 +228,14 @@ export async function startCollector({ port = PORT, connect = openDocker, assets
       server.off('error', reject);
       resolve();
     });
+  }).catch(error => {
+    history.close();
+    throw error;
   });
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Could not bind the local HTTP server');
   const boundPort = address.port;
+  const pruneTimer = setInterval(history.prune, 5 * 60_000);
   void monitor();
   return { port: boundPort, close };
 }

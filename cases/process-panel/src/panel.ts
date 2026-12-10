@@ -1,4 +1,4 @@
-import { SNAPSHOT_PATH, type ContainerState, type PublishedPort, type Snapshot } from './api.ts';
+import { HISTORY_PATH, SNAPSHOT_PATH, type ContainerState, type History, type PublishedPort, type Snapshot } from './api.ts';
 
 const portSearch = document.querySelector<HTMLInputElement>('#port-search')!;
 const status = document.querySelector<HTMLElement>('#status')!;
@@ -6,6 +6,17 @@ const scrollArea = document.querySelector<HTMLElement>('#table-area')!;
 const table = document.querySelector<HTMLTableElement>('#containers')!;
 const numbers = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
 const dates = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'medium' });
+const historyDates = new Intl.DateTimeFormat('ru-RU', {
+  year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3,
+});
+const historyPage = window.location.pathname === '/history';
+const historyStatus = document.querySelector<HTMLElement>('#history-status')!;
+const historyConnection = document.querySelector<HTMLElement>('#history-connection')!;
+const historyArea = document.querySelector<HTMLElement>('#history-table-area')!;
+const historyRows = document.querySelector<HTMLTableSectionElement>('#history-runs tbody')!;
+const gapSection = document.querySelector<HTMLElement>('#history-gaps')!;
+const gapList = gapSection.querySelector('ul')!;
 const states: Record<ContainerState, string> = {
   running: 'Работает', paused: 'На паузе', restarting: 'Перезапускается',
 };
@@ -93,14 +104,97 @@ function render() {
   table.replaceChildren(table.tHead!, ...bodies);
 }
 
-portSearch.addEventListener('input', render);
+function renderHistory(history: History) {
+  historyStatus.textContent = history.runs.length ? '' : 'Нет завершившихся запусков';
+  historyStatus.hidden = history.runs.length > 0;
+  historyArea.hidden = history.runs.length === 0;
+  historyRows.replaceChildren();
+  for (const run of history.runs) {
+    const row = historyRows.insertRow();
+    row.insertCell().textContent = run.project ?? 'Без проекта';
+
+    const name = document.createElement('th');
+    name.scope = 'row';
+    name.textContent = run.name;
+    row.append(name);
+
+    row.insertCell().textContent = run.startedAt ? historyDates.format(new Date(run.startedAt)) : 'Неизвестно';
+    const finished = historyDates.format(new Date(run.finishedAt));
+    row.insertCell().textContent = run.finishedAtEstimated ? `До ${finished}` : finished;
+    const result = run.exitCode === null ? 'Результат неизвестен' : `Код выхода ${run.exitCode}`;
+    row.insertCell().textContent = run.oomKilled ? `${result}, нехватка памяти` : result;
+  }
+
+  gapSection.hidden = history.gaps.length === 0;
+  gapList.replaceChildren();
+  for (const gap of history.gaps) {
+    const item = document.createElement('li');
+    const start = historyDates.format(new Date(gap.startedAt));
+    const end = historyDates.format(new Date(gap.finishedAt));
+    item.textContent = `С ${start} по ${end}`;
+    gapList.append(item);
+  }
+}
+
+function renderHistoryConnection() {
+  let message = '';
+  if (!collectorConnected) message = 'Связь со сборщиком потеряна';
+  else if (!snapshot?.dockerAvailable) message = 'Docker недоступен';
+  if (message && snapshot?.containerListUpdatedAt) {
+    message += `. Последнее состояние на ${dates.format(new Date(snapshot.containerListUpdatedAt))}.`;
+  }
+  historyConnection.hidden = !message;
+  if (historyConnection.textContent !== message) historyConnection.textContent = message;
+}
+
+let loadingHistory = false;
+let historyRefreshPending = false;
+async function loadHistory() {
+  historyRefreshPending = true;
+  if (loadingHistory) return;
+  loadingHistory = true;
+  while (historyRefreshPending) {
+    historyRefreshPending = false;
+    try {
+      const response = await fetch(HISTORY_PATH);
+      if (!response.ok) throw new Error('History request failed');
+      renderHistory(await response.json());
+    } catch {
+      historyStatus.textContent = 'Не удалось обновить историю';
+      historyStatus.hidden = false;
+    }
+  }
+  loadingHistory = false;
+}
+
+if (historyPage) {
+  document.title = 'История — Панель мониторинга проектов';
+  document.querySelector('nav [aria-current]')?.removeAttribute('aria-current');
+  document.querySelector('nav [href="/history"]')?.setAttribute('aria-current', 'page');
+  document.querySelector<HTMLElement>('#container-page')!.hidden = true;
+  document.querySelector<HTMLElement>('#history-page')!.hidden = false;
+  void loadHistory();
+  setInterval(loadHistory, 30_000);
+} else {
+  portSearch.addEventListener('input', render);
+}
+
 const events = new EventSource(SNAPSHOT_PATH);
 events.onmessage = event => {
-  snapshot = JSON.parse(event.data);
+  const previous = snapshot;
+  const wasConnected = collectorConnected;
+  snapshot = JSON.parse(event.data) as Snapshot;
   collectorConnected = true;
-  render();
+  if (!historyPage) {
+    render();
+    return;
+  }
+  renderHistoryConnection();
+  if (!wasConnected || snapshot.containerListUpdatedAt !== previous?.containerListUpdatedAt
+    || snapshot.dockerAvailable !== previous?.dockerAvailable) void loadHistory();
 };
 events.onerror = () => {
   collectorConnected = false;
-  render();
+  if (historyPage) renderHistoryConnection();
+  else render();
 };

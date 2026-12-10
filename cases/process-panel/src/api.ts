@@ -28,3 +28,26 @@ export interface Snapshot {
 }
 
 export const SNAPSHOT_PATH = '/api/containers';
+
+export interface CompletedRun {
+  containerId: string;
+  name: string;
+  project: string | null;
+  startedAt: string | null;
+  finishedAt: string;
+  finishedAtEstimated: boolean;
+  exitCode: number | null;
+  oomKilled: boolean;
+}
+
+export interface HistoryGap {
+  startedAt: string;
+  finishedAt: string;
+}
+
+export interface History {
+  runs: CompletedRun[];
+  gaps: HistoryGap[];
+}
+
+export const HISTORY_PATH = '/api/history';
