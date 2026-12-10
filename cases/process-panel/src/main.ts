@@ -45,7 +45,7 @@ function asset(name: string, contentType: string) {
 }
 
 async function main() {
-  switch (process.argv[2]) {
+  switch (process.argv[2] ?? 'start') {
     case 'start':
       await start();
       break;
@@ -63,7 +63,7 @@ async function main() {
       break;
     }
     default:
-      throw new Error('Команды: process-panel.exe start | stop');
+      throw new Error('Команды: process-panel.exe [start | stop]');
   }
 }
 
