@@ -52,14 +52,15 @@ function render() {
   });
   for (const project of projects) {
     const body = document.createElement('tbody');
-    if (project !== null) {
-      body.setAttribute('aria-label', project);
-      const heading = document.createElement('th');
-      heading.scope = 'rowgroup';
-      heading.colSpan = 5;
-      heading.textContent = project;
-      body.insertRow().append(heading);
-    }
+    const label = project ?? 'Без проекта';
+    body.setAttribute('aria-label', label);
+    body.classList.toggle('without-project', project === null);
+    const heading = document.createElement('th');
+    heading.scope = 'rowgroup';
+    heading.colSpan = 5;
+    heading.textContent = label;
+    body.insertRow().append(heading);
+
     const group = groups.get(project)!;
     group.sort((first, second) => first.container.name.localeCompare(second.container.name));
     for (const { container, resources } of group) {

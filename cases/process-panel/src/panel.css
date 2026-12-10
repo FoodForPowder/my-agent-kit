@@ -39,6 +39,8 @@ th, td { padding: .8rem 1rem; vertical-align: top; }
 thead { color: #42586b; background: #f8fafc; }
 tbody tr { border-top: 1px solid var(--border); }
 tbody th[scope="rowgroup"] { color: #294d6a; background: #eaf1f8; padding-block: .45rem; }
+tbody.without-project th[scope="rowgroup"] { color: #42586b; background: #f3f5f7; }
+tbody + tbody.without-project tr:first-child { border-top: 2px solid #9caebb; }
 tbody th[scope="row"] { min-width: 8rem; overflow-wrap: anywhere; font-weight: 600; }
 td:nth-last-child(-n+2), .ports { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ports div + div { margin-top: .25rem; }
