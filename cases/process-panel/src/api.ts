@@ -1,4 +1,5 @@
-export type ContainerState = 'running' | 'paused' | 'restarting';
+export const ACTIVE_STATES = ['running', 'paused', 'restarting'] as const;
+export type ContainerState = typeof ACTIVE_STATES[number];
 
 export interface PublishedPort {
   address: string;
@@ -22,7 +23,7 @@ export interface Resources {
 
 export interface Snapshot {
   dockerAvailable: boolean;
-  updatedAt: string | null;
+  containerListUpdatedAt: string | null;
   containers: { container: Container; resources: Resources | null }[];
 }
 

@@ -30,8 +30,8 @@ function render() {
   else if (!snapshot?.dockerAvailable) message = 'Docker недоступен';
   else if (!items.length) message = 'Нет запущенных контейнеров';
   else if (!visible.length) message = 'Контейнеры с этим портом не найдены';
-  if ((!collectorConnected || !snapshot?.dockerAvailable) && snapshot?.updatedAt) {
-    message += `. Последнее состояние на ${dates.format(new Date(snapshot.updatedAt))}.`;
+  if ((!collectorConnected || !snapshot?.dockerAvailable) && snapshot?.containerListUpdatedAt) {
+    message += `. Последнее состояние на ${dates.format(new Date(snapshot.containerListUpdatedAt))}.`;
   }
   if (status.textContent !== message) status.textContent = message;
   status.hidden = !message;

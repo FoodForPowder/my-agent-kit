@@ -9,6 +9,7 @@ import { openDocker } from '../src/docker.ts';
 import type { Snapshot } from '../src/api.ts';
 
 const id = 'a'.repeat(64);
+const removedId = 'b'.repeat(64);
 const container = {
   Id: id,
   Name: '/demo-web-1',
@@ -23,7 +24,10 @@ const container = {
 };
 
 async function setup(t: TestContext, initialContainers = [container], initiallyOnline = true) {
-  const engine = { containers: initialContainers, online: initiallyOnline, cpu: '2.10%', memory: '85MiB / 4GiB' };
+  const engine = {
+    containers: initialContainers, online: initiallyOnline, removedDuringList: false, availabilityChecks: 0,
+    cpu: '2.10%', memory: '85MiB / 4GiB',
+  };
   const listeners = new Set<ServerResponse>();
   const fixture = createServer((request, response) => {
     if (!engine.online) {
@@ -31,8 +35,17 @@ async function setup(t: TestContext, initialContainers = [container], initiallyO
       return;
     }
     switch (request.url) {
-      case '/ls': response.end(engine.containers.map(item => `${item.Id}\n`).join('')); break;
-      case '/inspect': response.end(JSON.stringify(engine.containers)); break;
+      case '/ls': {
+        const ids = engine.containers.map(item => item.Id);
+        if (engine.removedDuringList) ids.push(removedId);
+        response.end(ids.join('\n'));
+        break;
+      }
+      case '/inspect':
+        if (engine.removedDuringList) response.setHeader('x-missing-container', removedId);
+        response.end(JSON.stringify(engine.containers));
+        break;
+      case '/version': engine.availabilityChecks++; response.end('29.9.3'); break;
       case '/stats':
         response.end(JSON.stringify({ Container: id, CPUPerc: engine.cpu, MemUsage: engine.memory }) + '\n');
         break;
@@ -60,9 +73,9 @@ async function setup(t: TestContext, initialContainers = [container], initiallyO
   return {
     url: `http://127.0.0.1:${panel.port}`,
     engine,
-    async emit(action: string) {
+    async emit(action: string, type = 'container') {
       while (listeners.size === 0) await delay(20, undefined, { signal: t.signal });
-      for (const listener of listeners) listener.write(JSON.stringify({ Action: action, id }) + '\n');
+      for (const listener of listeners) listener.write(JSON.stringify({ Type: type, Action: action, id }) + '\n');
     },
     disconnect() {
       engine.online = false;
@@ -136,7 +149,7 @@ test('HTTP sends pause, restart and removal on the same connection', { timeout: 
 test('HTTP distinguishes an unavailable engine, an empty engine and a stale list', { timeout: 10_000 }, async t => {
   const { url, engine, emit, disconnect } = await setup(t, [], false);
   const next = await updates(t, url);
-  assert.deepEqual(await next(() => true), { dockerAvailable: false, updatedAt: null, containers: [] });
+  assert.deepEqual(await next(() => true), { dockerAvailable: false, containerListUpdatedAt: null, containers: [] });
 
   engine.online = true;
   await next(value => value.dockerAvailable && value.containers.length === 0);
@@ -146,13 +159,46 @@ test('HTTP distinguishes an unavailable engine, an empty engine and a stale list
 
   disconnect();
   const stale = await next(value => !value.dockerAvailable);
-  assert.equal(stale.updatedAt, current.updatedAt);
+  assert.equal(stale.containerListUpdatedAt, current.containerListUpdatedAt);
   assert.equal(stale.containers[0]?.container.id, id);
   assert.equal(stale.containers[0]?.resources, null);
 
   engine.containers = [];
   engine.online = true;
   await next(value => value.dockerAvailable && value.containers.length === 0);
+});
+
+test('HTTP keeps the Docker connection when a container disappears during inspection', { timeout: 8_000 }, async t => {
+  const { url, engine, emit } = await setup(t);
+  const next = await updates(t, url);
+  await next(value => value.containers[0]?.container.state === 'running');
+  engine.removedDuringList = true;
+  engine.containers = [{ ...container, State: { Status: 'paused' } }];
+  await emit('destroy');
+  const current = await next(value => !value.dockerAvailable || value.containers[0]?.container.state === 'paused');
+  assert.equal(current.dockerAvailable, true);
+  assert.equal(current.containers.length, 1);
+  assert.equal(current.containers[0].container.state, 'paused');
+});
+
+test('HTTP refreshes published ports on a Docker network event', { timeout: 8_000 }, async t => {
+  const { url, engine, emit } = await setup(t);
+  const next = await updates(t, url);
+  await next(value => value.containers[0]?.container.ports.some(port => port.hostPort === 8080));
+  engine.containers = [{ ...container, NetworkSettings: { Ports: {
+    ...container.NetworkSettings.Ports, '80/tcp': [{ HostIp: '127.0.0.1', HostPort: '8081' }],
+  } } }];
+  await emit('connect', 'network');
+  await next(value => value.containers[0]?.container.ports.some(port => port.hostPort === 8081));
+});
+
+test('HTTP detects a Docker command failure even if the event stream stays open', { timeout: 9_000 }, async t => {
+  const { url, engine } = await setup(t, []);
+  const next = await updates(t, url);
+  await next(value => value.dockerAvailable);
+  while (engine.availabilityChecks === 0) await delay(20, undefined, { signal: t.signal });
+  engine.online = false;
+  await next(value => !value.dockerAvailable);
 });
 
 test('HTTP refreshes CPU and memory on the next five-second sample', { timeout: 12_000 }, async t => {
@@ -166,8 +212,8 @@ test('HTTP refreshes CPU and memory on the next five-second sample', { timeout: 
   const zero = await next(value => value.containers[0]?.resources?.cpuPercent === 0);
   assert.deepEqual(zero.containers[0].resources, { cpuPercent: 0, memoryMiB: 0.5 });
 
-  engine.cpu = '--';
-  engine.memory = '--';
+  engine.cpu = '0.00%';
+  engine.memory = '0B / 0B';
   const missing = await next(value => value.containers[0]?.resources?.cpuPercent === null);
   assert.deepEqual(missing.containers[0].resources, { cpuPercent: null, memoryMiB: null });
 });

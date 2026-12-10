@@ -19,7 +19,7 @@ interface CollectorOptions {
 export async function startCollector({ port = PORT, connect = openDocker, assets = {} }: CollectorOptions = {}) {
   const lifetime = new AbortController();
   const clients = new Set<ServerResponse>();
-  let snapshot: Snapshot = { dockerAvailable: false, updatedAt: null, containers: [] };
+  let snapshot: Snapshot = { dockerAvailable: false, containerListUpdatedAt: null, containers: [] };
 
   function send(response: ServerResponse) {
     // Drop a stalled connection so it can reconnect to the current snapshot.
@@ -46,9 +46,9 @@ export async function startCollector({ port = PORT, connect = openDocker, assets
         let refreshing = false;
         let refreshPending = false;
 
-        function publishOnline(updatedAt: string | null) {
-          publish({ dockerAvailable: true, updatedAt, containers: containers.map(container => ({
-            container, resources: measurements.get(container.id) ?? null,
+        function publishOnline(containerListUpdatedAt: string | null) {
+          publish({ dockerAvailable: true, containerListUpdatedAt, containers: containers.map(container => ({
+            container, resources: container.state === 'restarting' ? null : measurements.get(container.id) ?? null,
           })) });
         }
 
@@ -56,13 +56,22 @@ export async function startCollector({ port = PORT, connect = openDocker, assets
           if (measuring || signal.aborted) return;
           measuring = true;
           try {
-            measurements = containers.length ? await docker.stats() : new Map();
+            let statsFailed = false;
+            if (containers.length) {
+              try {
+                measurements = await docker.stats();
+              } catch {
+                statsFailed = true;
+                measurements = new Map();
+              }
+              if (!signal.aborted) publishOnline(snapshot.containerListUpdatedAt);
+            }
+            if (!signal.aborted && (!containers.length || statsFailed)) await docker.checkAvailability();
           } catch {
-            measurements = new Map();
+            connection.abort();
           } finally {
             measuring = false;
           }
-          if (!signal.aborted) publishOnline(snapshot.updatedAt);
         }
 
         async function refresh() {
@@ -75,6 +84,10 @@ export async function startCollector({ port = PORT, connect = openDocker, assets
               const next = await docker.list();
               if (signal.aborted) return;
               containers = next;
+              const activeIds = new Set(containers.map(container => container.id));
+              for (const id of measurements.keys()) {
+                if (!activeIds.has(id)) measurements.delete(id);
+              }
               publishOnline(new Date().toISOString());
               if (!resourceTimer) {
                 void measure();
