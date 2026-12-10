@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Контейнеры — Панель мониторинга проектов</title>
+  <link rel="stylesheet" href="/panel.css">
+  <script type="module" src="/panel.js"></script>
+</head>
+<body>
+  <header>
+    <div class="shell">
+      <p class="product">Панель мониторинга проектов</p>
+      <nav aria-label="Разделы панели"><a href="/" aria-current="page">Контейнеры</a></nav>
+    </div>
+  </header>
+  <main class="shell" aria-label="Контейнеры">
+    <div class="search">
+      <label for="port-search">Порт компьютера</label>
+      <input id="port-search" type="search" inputmode="numeric" autocomplete="off" placeholder="8080">
+    </div>
+    <p id="status" role="status">Docker недоступен</p>
+    <div id="table-area" class="table-area" tabindex="0" aria-label="Активные контейнеры" role="region" hidden>
+      <table id="containers" aria-label="Активные контейнеры">
+        <thead>
+          <tr>
+            <th scope="col">Контейнер</th>
+            <th scope="col">Состояние</th>
+            <th scope="col">Опубликованные порты</th>
+            <th scope="col">CPU</th>
+            <th scope="col">Память</th>
+          </tr>
+        </thead>
+      </table>
+    </div>
+  </main>
+</body>
+</html>
