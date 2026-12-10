@@ -1,6 +1,6 @@
 import { createServer, type ServerResponse } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { HISTORY_PATH, SNAPSHOT_PATH, type Container, type Resources, type Snapshot } from './api.ts';
+import { containerIdFromStopPath, HISTORY_PATH, SNAPSHOT_PATH, type Container, type Resources, type Snapshot } from './api.ts';
 import { eventTimestamp, openDocker, type DockerEvent } from './docker.ts';
 import { openHistory } from './history.ts';
 
@@ -229,13 +229,13 @@ export async function startCollector({
       response.writeHead(204, { [CONTROL_HEADER]: CONTROL_VERSION }).end(close);
       return;
     }
-    const stop = request.method === 'POST' && /^\/api\/containers\/([0-9a-f]{64})\/stop$/.exec(request.url ?? '');
-    if (stop) {
+    const stopId = request.method === 'POST' && containerIdFromStopPath(request.url);
+    if (stopId) {
       if (origin !== `http://${host}`) {
         response.writeHead(403).end();
         return;
       }
-      void stopContainer(stop[1]).then(status => response.writeHead(status).end());
+      void stopContainer(stopId).then(status => response.writeHead(status).end());
       return;
     }
     if (request.method === 'GET' && request.url === HISTORY_PATH) {

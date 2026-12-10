@@ -1,9 +1,10 @@
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import type { Container, History } from './api.ts';
 import type { DockerEvent, ObservedContainer } from './docker.ts';
 
 const nanosPerMs = 1_000_000n;
 const retentionMs = 7 * 86_400_000;
+const ambiguousFinish = 2;
 
 function isoDate(nanos: string): string {
   return new Date(Number(BigInt(nanos) / nanosPerMs)).toISOString();
@@ -19,6 +20,7 @@ export function openHistory(path: string, now: () => number) {
       project TEXT,
       started_ns INTEGER,
       finished_ns INTEGER,
+      observed_ns INTEGER,
       exit_code INTEGER,
       oom_killed INTEGER NOT NULL DEFAULT 0,
       start_inferred INTEGER NOT NULL DEFAULT 0,
@@ -49,6 +51,10 @@ export function openHistory(path: string, now: () => number) {
     );
   `);
 
+  if (!db.prepare('PRAGMA table_info(runs)').all().some(column => column.name === 'observed_ns')) {
+    db.exec('ALTER TABLE runs ADD COLUMN observed_ns INTEGER');
+  }
+
   const saveEvent = db.prepare('INSERT OR IGNORE INTO lifecycle_events VALUES (?, ?, ?)');
   const saveCursor = db.prepare(`
     INSERT INTO event_cursor VALUES (1, ?, ?)
@@ -56,34 +62,69 @@ export function openHistory(path: string, now: () => number) {
     WHERE excluded.time_ns >= event_cursor.time_ns
   `);
   const startRun = db.prepare(`
-    INSERT INTO runs (container_id, name, project, started_ns, oom_killed, start_inferred) VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO runs (container_id, name, project, started_ns, observed_ns, oom_killed, start_inferred)
+    VALUES (:containerId, :name, :project, :startedAt, :observedAt, :oomKilled, :startInferred)
   `);
   const getOpen = db.prepare(`
-    SELECT id, start_inferred FROM runs WHERE container_id = ? AND finished_ns IS NULL
-      AND (started_ns <= ? OR started_ns IS NULL)
-    ORDER BY started_ns DESC LIMIT 1
+    SELECT id, start_inferred, started_ns IS NOT NULL AS has_start,
+      CAST(COALESCE(observed_ns, started_ns) AS TEXT) AS observed
+    FROM runs WHERE container_id = ? AND finished_ns IS NULL
+      AND COALESCE(started_ns, observed_ns, 0) <= ?
+    ORDER BY COALESCE(started_ns, observed_ns) DESC, id DESC LIMIT 1
   `);
   const latestRunAt = db.prepare(`
-    SELECT id, finished_ns IS NOT NULL AS finished, finish_inferred FROM runs
-    WHERE container_id = ? AND (started_ns <= ? OR started_ns IS NULL)
-    ORDER BY started_ns DESC, id DESC LIMIT 1
+    SELECT id, finished_ns IS NOT NULL AS finished, finish_inferred, started_ns IS NOT NULL AS has_start,
+      CAST(COALESCE(observed_ns, started_ns) AS TEXT) AS observed
+    FROM runs WHERE container_id = ? AND COALESCE(started_ns, observed_ns, 0) <= ?
+      AND finish_inferred != ${ambiguousFinish}
+    ORDER BY COALESCE(started_ns, observed_ns, finished_ns) DESC, id DESC LIMIT 1
   `);
-  const setInspectedStart = db.prepare('UPDATE runs SET started_ns = ?, start_inferred = 1 WHERE id = ?');
+  const confirmInspection = db.prepare(`
+    UPDATE runs SET started_ns = COALESCE(started_ns, :startedAt),
+      start_inferred = CASE WHEN started_ns IS NULL THEN 1 ELSE start_inferred END,
+      observed_ns = MAX(COALESCE(observed_ns, :observedAt), :observedAt)
+    WHERE id = :id
+  `);
   const confirmStart = db.prepare('UPDATE runs SET started_ns = ?, start_inferred = 0 WHERE id = ?');
   const finishRun = db.prepare('UPDATE runs SET finished_ns = ?, exit_code = ?, finish_inferred = ? WHERE id = ?');
-  const openRuns = db.prepare('SELECT id, container_id, CAST(started_ns AS TEXT) AS started FROM runs WHERE finished_ns IS NULL');
-  const hasCompletedRun = db.prepare('SELECT 1 FROM runs WHERE container_id = ? AND finished_ns >= ? LIMIT 1');
+  const finishOtherOpenRuns = db.prepare(`
+    UPDATE runs SET finished_ns = :time, finish_inferred = 1
+    WHERE container_id = :containerId AND finished_ns IS NULL AND id != :matchedId
+      AND COALESCE(started_ns, observed_ns, 0) <= :time
+  `);
+  // Keep the earlier evidence without counting an ambiguous completion twice.
+  const hideAmbiguousRuns = db.prepare(`
+    UPDATE runs SET finished_ns = COALESCE(finished_ns, :time), finish_inferred = ${ambiguousFinish}
+    WHERE container_id = :containerId AND id != :matchedId
+      AND (finished_ns IS NULL OR (finish_inferred = 1 AND finished_ns >= :time))
+      AND EXISTS (
+        SELECT 1 FROM history_gaps
+        WHERE end_ns > COALESCE(runs.observed_ns, runs.started_ns, 0) AND end_ns <= :time
+      )
+  `);
+  const openRuns = db.prepare(`
+    SELECT id, container_id, CAST(started_ns AS TEXT) AS started, CAST(observed_ns AS TEXT) AS observed
+    FROM runs WHERE finished_ns IS NULL ORDER BY started_ns DESC, id
+  `);
+  const hasCompletedRun = db.prepare(`
+    SELECT 1 FROM runs WHERE container_id = :containerId
+      AND (finished_ns > :startedAt OR (finished_ns = :startedAt AND finish_inferred = 0))
+    LIMIT 1
+  `);
   const finishWithoutStart = db.prepare(`
     INSERT INTO runs (container_id, name, project, finished_ns, exit_code) VALUES (?, ?, ?, ?, ?)
   `);
   const markOom = db.prepare('UPDATE runs SET oom_killed = 1 WHERE id = ?');
+  const deleteRun = db.prepare('DELETE FROM runs WHERE id = ?');
   const completedRuns = db.prepare(`
     SELECT container_id, name, project, CAST(started_ns AS TEXT) AS started,
       CAST(finished_ns AS TEXT) AS finished, exit_code, oom_killed, finish_inferred
-    FROM runs WHERE finished_ns IS NOT NULL ORDER BY finished_ns DESC, id DESC
+    FROM runs WHERE finished_ns IS NOT NULL AND finish_inferred != ${ambiguousFinish}
+    ORDER BY finished_ns DESC, id DESC
   `);
 
   const recordGap = db.prepare('INSERT OR IGNORE INTO history_gaps VALUES (?, ?)');
+  const hasGap = db.prepare('SELECT 1 FROM history_gaps WHERE end_ns > ? AND end_ns <= ? LIMIT 1');
   const completedGaps = db.prepare(`
     SELECT CAST(start_ns AS TEXT) AS started, CAST(end_ns AS TEXT) AS finished
     FROM history_gaps ORDER BY end_ns DESC
@@ -138,24 +179,45 @@ export function openHistory(path: string, now: () => number) {
     },
 
     reconcile(observations: ObservedContainer[], listStartedAt: bigint, observedAt: bigint) {
-      const current = new Map(observations.map(item => [item.container.id, item]));
+      const observationsById = new Map(observations.map(item => [item.container.id, item]));
+      const current = new Map(observationsById);
       transaction(() => {
+        const confirmed = new Map<string, SQLOutputValue>();
         for (const run of openRuns.all()) {
           const id = run.container_id as string;
           const startedAt = run.started === null ? null : BigInt(run.started as string);
-          const observed = current.get(id);
-          if (!observed && (startedAt === null || startedAt <= listStartedAt)) {
-            finishRun.run(observedAt, null, 1, run.id);
-          } else if (observed?.startedAt != null && startedAt != null && observed.startedAt > startedAt) {
-            finishRun.run(observed.startedAt, null, 1, run.id);
-          } else {
-            if (observed?.startedAt != null && startedAt === null) setInspectedStart.run(observed.startedAt, run.id);
-            current.delete(id);
+          const evidenceAt = startedAt ?? (run.observed === null ? null : BigInt(run.observed as string));
+          const inspected = observationsById.get(id);
+          const inspectedStart = inspected?.startedAt;
+          let finishedAt: bigint | null = null;
+          if (!inspected && (evidenceAt === null || evidenceAt <= listStartedAt)) finishedAt = observedAt;
+          if (inspectedStart != null && evidenceAt !== null && inspectedStart > evidenceAt) finishedAt = inspectedStart;
+          if (finishedAt !== null) {
+            if (startedAt === null && evidenceAt !== null) {
+              hideAmbiguousRuns.run({ time: evidenceAt, containerId: id, matchedId: run.id });
+            }
+            finishRun.run(finishedAt, null, 1, run.id);
+            continue;
           }
+
+          const missingStart = startedAt === null && (evidenceAt === null || evidenceAt <= listStartedAt);
+          if (inspectedStart != null && inspected?.container.state !== 'restarting' && (inspectedStart === startedAt || missingStart)) {
+            const knownRun = confirmed.get(id);
+            if (missingStart && knownRun !== undefined) {
+              // An unchanged inspected start identifies a run for the unassigned OOM.
+              markOom.run(knownRun);
+              deleteRun.run(run.id);
+            } else {
+              confirmInspection.run({ id: run.id, startedAt: inspectedStart, observedAt: listStartedAt });
+              confirmed.set(id, run.id);
+            }
+          }
+          current.delete(id);
         }
         for (const { container, startedAt } of current.values()) {
-          if (container.state !== 'restarting' && startedAt !== null && !hasCompletedRun.get(container.id, startedAt)) {
-            startRun.run(container.id, container.name, container.project, startedAt, 0, 1);
+          if (container.state !== 'restarting' && startedAt !== null && !hasCompletedRun.get({ containerId: container.id, startedAt })) {
+            startRun.run({ containerId: container.id, name: container.name, project: container.project,
+              startedAt, observedAt: listStartedAt, oomKilled: 0, startInferred: 1 });
           }
         }
       });
@@ -169,22 +231,31 @@ export function openHistory(path: string, now: () => number) {
           const open = getOpen.get(actorId, timeNano);
           const name = attributes.name || actorId;
           const project = attributes['com.docker.compose.project'] || null;
+          // A run observed before a gap could have been replaced by another run of the same container.
+          const canLink = (run: Record<string, SQLOutputValue>) =>
+            !hasGap.get(BigInt((run.observed as string | null) ?? '0'), timeNano);
           if (action === 'start') {
-            if (canConfirmInferredStart && open?.start_inferred === 1) {
+            if (canConfirmInferredStart && open?.start_inferred === 1 && canLink(open)) {
               confirmStart.run(timeNano, open.id);
             } else {
-              if (open) finishRun.run(timeNano, null, 1, open.id);
-              startRun.run(actorId, name, project, timeNano, 0, 0);
+              finishOtherOpenRuns.run({ time: timeNano, containerId: actorId, matchedId: 0 });
+              startRun.run({ containerId: actorId, name, project,
+                startedAt: timeNano, observedAt: timeNano, oomKilled: 0, startInferred: 0 });
             }
           } else if (action === 'die') {
             const exitCode = /^-?\d+$/.test(attributes.exitCode ?? '') ? Number(attributes.exitCode) : null;
             const latest = open ?? latestRunAt.get(actorId, timeNano);
-            if (latest && (!latest.finished || latest.finish_inferred)) finishRun.run(timeNano, exitCode, 0, latest.id);
+            const matched = latest && (!latest.finished || latest.finish_inferred) && canLink(latest) ? latest : undefined;
+            const finish = { time: timeNano, containerId: actorId, matchedId: matched?.id ?? 0 };
+            if (!matched?.has_start) hideAmbiguousRuns.run(finish);
+            finishOtherOpenRuns.run(finish);
+            if (matched) finishRun.run(timeNano, exitCode, 0, matched.id);
             else finishWithoutStart.run(actorId, name, project, timeNano, exitCode);
-          } else if (open) {
+          } else if (open && canLink(open)) {
             markOom.run(open.id);
           } else {
-            startRun.run(actorId, name, project, null, 1, 0);
+            startRun.run({ containerId: actorId, name, project,
+              startedAt: null, observedAt: timeNano, oomKilled: 1, startInferred: 0 });
           }
         }
         saveCursor.run(timeNano, event.key);

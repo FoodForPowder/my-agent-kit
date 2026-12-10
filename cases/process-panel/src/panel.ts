@@ -64,17 +64,21 @@ function measurement(value: number | null | undefined, unit: string): string {
   return value == null ? 'Нет данных' : `${numbers.format(value)} ${unit}`;
 }
 
+function connectionMessage(): string {
+  if (collectorConnected && snapshot?.dockerAvailable) return '';
+  const message = collectorConnected ? 'Docker недоступен' : 'Связь со сборщиком потеряна';
+  const updatedAt = snapshot?.containerListUpdatedAt;
+  return updatedAt ? `${message}. Последнее состояние на ${dates.format(new Date(updatedAt))}.` : message;
+}
+
 function render() {
   const query = portSearch.value.trim();
   const items = snapshot?.containers ?? [];
   const visible = items.filter(({ container }) => !query || container.ports.some(port => String(port.hostPort) === query));
-  let message = '';
-  if (!collectorConnected) message = 'Связь со сборщиком потеряна';
-  else if (!snapshot?.dockerAvailable) message = 'Docker недоступен';
-  else if (!items.length) message = 'Нет запущенных контейнеров';
-  else if (!visible.length) message = 'Контейнеры с этим портом не найдены';
-  if ((!collectorConnected || !snapshot?.dockerAvailable) && snapshot?.containerListUpdatedAt) {
-    message += `. Последнее состояние на ${dates.format(new Date(snapshot.containerListUpdatedAt))}.`;
+  let message = connectionMessage();
+  if (!message) {
+    if (!items.length) message = 'Нет запущенных контейнеров';
+    else if (!visible.length) message = 'Контейнеры с этим портом не найдены';
   }
   if (status.textContent !== message) status.textContent = message;
   status.hidden = !message;
@@ -184,12 +188,7 @@ function renderHistory(history: History) {
 }
 
 function renderHistoryConnection() {
-  let message = '';
-  if (!collectorConnected) message = 'Связь со сборщиком потеряна';
-  else if (!snapshot?.dockerAvailable) message = 'Docker недоступен';
-  if (message && snapshot?.containerListUpdatedAt) {
-    message += `. Последнее состояние на ${dates.format(new Date(snapshot.containerListUpdatedAt))}.`;
-  }
+  const message = connectionMessage();
   historyConnection.hidden = !message;
   if (historyConnection.textContent !== message) historyConnection.textContent = message;
 }

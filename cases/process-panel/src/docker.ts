@@ -44,9 +44,9 @@ export interface ObservedContainer {
 function inspectTimestamp(value: string | undefined): bigint | null {
   const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/.exec(value ?? '');
   if (!match) return null;
-  const seconds = Date.parse(`${match[1]}Z`);
-  if (!Number.isFinite(seconds) || seconds <= 0) return null;
-  return BigInt(seconds) * 1_000_000n + BigInt((match[2] ?? '').padEnd(9, '0'));
+  const milliseconds = Date.parse(`${match[1]}Z`);
+  if (!Number.isFinite(milliseconds) || milliseconds <= 0) return null;
+  return BigInt(milliseconds) * 1_000_000n + BigInt((match[2] ?? '').padEnd(9, '0'));
 }
 
 interface Inspection {

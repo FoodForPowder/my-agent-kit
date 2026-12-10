@@ -34,6 +34,12 @@ export function containerStopPath(id: string): string {
   return `${SNAPSHOT_PATH}/${id}/stop`;
 }
 
+const stopPath = new RegExp(`^${containerStopPath('([0-9a-f]{64})')}$`);
+
+export function containerIdFromStopPath(path: string | undefined): string | undefined {
+  return path === undefined ? undefined : stopPath.exec(path)?.[1];
+}
+
 export interface CompletedRun {
   containerId: string;
   name: string;

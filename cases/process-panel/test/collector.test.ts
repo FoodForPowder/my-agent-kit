@@ -588,3 +588,42 @@ test('HTTP keeps an inspected run when a later start survives a recovery gap', {
     [startedAt, null],
   ]);
 });
+test('HTTP preserves surviving completion events with an unknown start after a history gap', { timeout: 10_000 }, async t => {
+  const startedAt = new Date(Date.now() - 20_000).toISOString();
+  const running = { ...container, State: { Status: 'running', StartedAt: startedAt } };
+  const unchangedId = 'c'.repeat(64);
+  const unchanged = { ...running, Id: unchangedId, Name: '/demo-cache-1' };
+  const panel = await setup(t, [running, { ...running, Id: removedId, Name: '/demo-worker-1' }, unchanged]);
+  const next = await updates(t, panel.url);
+  const initial = await next(value => value.dockerAvailable && value.containers.length === 3);
+  await panel.emit('rename');
+  await next(value => value.containerListUpdatedAt !== initial.containerListUpdatedAt);
+  panel.disconnect();
+  await next(value => !value.dockerAvailable);
+
+  const first = BigInt(Date.now()) * 1_000_000n;
+  const worker = { name: 'demo-worker-1', 'com.docker.compose.project': 'demo' };
+  panel.queueHistory('die', first + 1n, { exitCode: '3' });
+  panel.queueHistory('start', first + 2n);
+  panel.queueEvent('container', 'die', first + 3n, { ...worker, exitCode: '4' }, removedId);
+  panel.queueEvent('container', 'start', first + 4n, worker, removedId);
+  for (let index = 5n; index < 257n; index++) panel.queueEvent('image', 'pull', first + index);
+  panel.queueHistory('oom', first + 257n);
+  panel.queueHistory('die', first + 258n, { exitCode: '137' });
+  panel.queueEvent('container', 'die', first + 259n, { ...worker, exitCode: '8' }, removedId);
+  panel.queueEvent('container', 'oom', first + 260n, { name: 'demo-cache-1' }, unchangedId);
+  panel.engine.containers = [unchanged];
+  panel.engine.online = true;
+  await next(value => value.dockerAvailable && value.containers.length === 1);
+
+  panel.engine.containers = [];
+  const live = BigInt(Date.now()) * 1_000_000n;
+  panel.queueEvent('container', 'die', live, { name: 'demo-cache-1', exitCode: '137' }, unchangedId);
+  const { runs, gaps } = await waitForHistory(t, panel.url, value => value.runs.some(run => run.containerId === unchangedId));
+  assert.equal(gaps.length, 1);
+  assert.deepEqual(runs.map(run => [run.containerId, run.startedAt, run.finishedAtEstimated, run.exitCode, run.oomKilled]), [
+    [unchangedId, startedAt, false, 137, true],
+    [removedId, null, false, 8, false],
+    [id, null, false, 137, true],
+  ]);
+});
