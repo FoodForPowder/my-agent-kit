@@ -26,7 +26,15 @@ if (args[0] === 'events') {
   }
 } else {
   const command = args[0] === 'container' ? args[1] : args[0];
-  const response = await fetch(`${engine}/${command}`);
+  const url = new URL(`${engine}/${command}`);
+  if (command === 'stop') {
+    if (args[0] !== 'container' || args.length !== 3) process.exit(1);
+    url.searchParams.set('id', args[2]);
+  }
+  if (command === 'inspect') {
+    for (const id of args.slice(3)) url.searchParams.append('id', id);
+  }
+  const response = await fetch(url);
   const missing = response.headers.get('x-missing-container');
   if (missing) {
     process.stdout.write(await response.text());

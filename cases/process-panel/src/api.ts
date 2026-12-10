@@ -24,10 +24,15 @@ export interface Resources {
 export interface Snapshot {
   dockerAvailable: boolean;
   containerListUpdatedAt: string | null;
+  stoppingContainerIds: string[];
   containers: { container: Container; resources: Resources | null }[];
 }
 
 export const SNAPSHOT_PATH = '/api/containers';
+
+export function containerStopPath(id: string): string {
+  return `${SNAPSHOT_PATH}/${id}/stop`;
+}
 
 export interface CompletedRun {
   containerId: string;

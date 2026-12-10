@@ -100,10 +100,10 @@ export async function openDocker(
   signal: AbortSignal,
   command: DockerCommand = { executable: 'docker', args: [] },
 ) {
-  const options = { env: command.env, windowsHide: true, signal };
-  async function run(args: string[], timeout = 10_000) {
+  const options = { env: command.env, windowsHide: true };
+  async function run(args: string[], timeout = 10_000, commandSignal = signal) {
     const { stdout } = await exec(command.executable, [...command.args, ...args], {
-      ...options, timeout, maxBuffer: 8 * 1024 * 1024,
+      ...options, signal: commandSignal, timeout, maxBuffer: 8 * 1024 * 1024,
     });
     return stdout;
   }
@@ -112,10 +112,12 @@ export async function openDocker(
     '--format', '{{.Endpoints.docker.Host}}'])).trim();
   if (endpoint !== LOCAL_ENDPOINT) throw new Error(`Docker context ${CONTEXT} must use ${LOCAL_ENDPOINT}`);
   const host = ['--host', endpoint];
-  const runLocal = (args: string[], timeout?: number) => run([...host, ...args], timeout);
+  const runLocal = (args: string[], timeout?: number, commandSignal?: AbortSignal) =>
+    run([...host, ...args], timeout, commandSignal);
 
-  async function inspect(ids: string[]): Promise<Inspection[]> {
-    const output = await runLocal(['inspect', '--type', 'container', ...ids]).catch((error: unknown) => {
+  async function inspect(ids: string[], commandSignal?: AbortSignal): Promise<Inspection[]> {
+    const args = ['inspect', '--type', 'container', ...ids];
+    const output = await runLocal(args, undefined, commandSignal).catch((error: unknown) => {
       // Docker returns successful inspections even when a listed container disappears.
       if (missingContainers(error)) return error.stdout;
       throw error;
@@ -150,6 +152,15 @@ export async function openDocker(
       return containers;
     },
 
+    async stop(id: string, operationSignal: AbortSignal): Promise<boolean> {
+      const [target] = await inspect([id], operationSignal);
+      // Docker can resolve a missing ID as a name. Check the inspected identity.
+      if (target?.Id !== id || !isActive(target.State.Status)) return false;
+      // The stop timeout belongs to Docker and can be longer than the observation timeout.
+      await runLocal(['container', 'stop', id], 0, operationSignal);
+      return true;
+    },
+
     async stats(): Promise<Map<string, Resources>> {
       const output = (await runLocal(['stats', '--no-stream', '--no-trunc', '--format', 'json'], 4_000)).trim();
       const measurements = new Map<string, Resources>();
@@ -171,7 +182,7 @@ export async function openDocker(
 
     async watch(since: string, receive: (event: DockerEvent) => void): Promise<void> {
       const events = spawn(command.executable, [...command.args, ...host, 'events', '--since', since, '--format', 'json'],
-      { ...options, stdio: ['ignore', 'pipe', 'ignore'] });
+      { ...options, signal, stdio: ['ignore', 'pipe', 'ignore'] });
       const lines = createInterface({ input: events.stdout, crlfDelay: Infinity });
       await Promise.all([once(events, 'close'), (async () => {
         for await (const line of lines) {

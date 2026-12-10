@@ -25,9 +25,15 @@ export async function startCollector({
   const history = openHistory(historyPath, now);
   const lifetime = new AbortController();
   const clients = new Set<ServerResponse>();
+  const stopping = new Set<string>();
   const saved = history.latestSnapshot();
+  let activeDocker: {
+    stop(id: string, signal: AbortSignal): Promise<boolean>;
+    refresh(): Promise<boolean>;
+  } | undefined;
   let snapshot: Snapshot = {
     dockerAvailable: false,
+    stoppingContainerIds: [],
     containerListUpdatedAt: saved?.updatedAt ?? null,
     containers: saved?.containers.map(container => ({ container, resources: null })) ?? [],
   };
@@ -38,8 +44,8 @@ export async function startCollector({
     else response.write(`data: ${JSON.stringify(snapshot)}\n\n`);
   }
 
-  function publish(next: Snapshot) {
-    snapshot = next;
+  function publish(next: Omit<Snapshot, 'stoppingContainerIds'>) {
+    snapshot = { ...next, stoppingContainerIds: [...stopping] };
     for (const client of clients) send(client);
   }
 
@@ -56,8 +62,8 @@ export async function startCollector({
       try {
         const docker = await connect(signal);
         let measuring = false;
-        let refreshing = false;
-        let refreshPending = false;
+        let refreshTail = Promise.resolve(true);
+        let pendingRefresh: Promise<boolean> | undefined;
         let firstList = true;
 
         function publishOnline(containerListUpdatedAt: string | null) {
@@ -88,16 +94,15 @@ export async function startCollector({
           }
         }
 
-        async function refresh() {
-          refreshPending = true;
-          if (refreshing) return;
-          refreshing = true;
-          try {
-            while (refreshPending && !signal.aborted) {
-              refreshPending = false;
+        function refresh(): Promise<boolean> {
+          // Coalesce requests until the list starts. Later requests need a new list.
+          pendingRefresh ??= refreshTail.then(async () => {
+            pendingRefresh = undefined;
+            if (signal.aborted) return false;
+            try {
               const listStartedAt = BigInt(now()) * 1_000_000n;
               const next = await docker.list();
-              if (signal.aborted) return;
+              if (signal.aborted) return false;
               const captured = now();
               if (firstList) {
                 history.reconcile(next, listStartedAt, BigInt(captured) * 1_000_000n);
@@ -115,13 +120,17 @@ export async function startCollector({
                 void measure();
                 resourceTimer = setInterval(measure, 5_000);
               }
+              return true;
+            } catch {
+              connection.abort();
+              return false;
             }
-          } catch {
-            connection.abort();
-          } finally {
-            refreshing = false;
-          }
+          });
+          refreshTail = pendingRefresh;
+          return pendingRefresh;
         }
+
+        activeDocker = { stop: docker.stop, refresh };
 
         let pending: DockerEvent[] | undefined = [];
         const watch = docker.watch(since, event => {
@@ -162,6 +171,7 @@ export async function startCollector({
       } catch {
         // A missing CLI, engine or event stream is retried in the fixed context.
       } finally {
+        activeDocker = undefined;
         connection.abort();
         clearInterval(resourceTimer);
       }
@@ -174,10 +184,35 @@ export async function startCollector({
     }
   }
 
+  async function stopContainer(id: string) {
+    const docker = activeDocker;
+    if (!docker || !snapshot.dockerAvailable) return 503;
+    if (stopping.has(id)) return 409;
+    if (!snapshot.containers.some(item => item.container.id === id)) return 404;
+
+    stopping.add(id);
+    publish(snapshot);
+    try {
+      let status = 502;
+      try {
+        status = await docker.stop(id, lifetime.signal) ? 204 : 404;
+      } catch {
+        // Refresh even after a command failure. The container could have disappeared.
+      }
+
+      if (!snapshot.dockerAvailable || !await activeDocker?.refresh()) return 503;
+      if (status === 204 && snapshot.containers.some(item => item.container.id === id)) return 502;
+      return status;
+    } finally {
+      stopping.delete(id);
+      if (!lifetime.signal.aborted) publish(snapshot);
+    }
+  }
+
   const server = createServer((request, response) => {
     const { host, origin } = request.headers;
     const localAddress = `127.0.0.1:${boundPort}`;
-    if (host !== localAddress && host !== `localhost:${boundPort}`) {
+    if (request.headersDistinct.host?.length !== 1 || (host !== localAddress && host !== `localhost:${boundPort}`)) {
       response.writeHead(403).end();
       return;
     }
@@ -192,6 +227,15 @@ export async function startCollector({
         return;
       }
       response.writeHead(204, { [CONTROL_HEADER]: CONTROL_VERSION }).end(close);
+      return;
+    }
+    const stop = request.method === 'POST' && /^\/api\/containers\/([0-9a-f]{64})\/stop$/.exec(request.url ?? '');
+    if (stop) {
+      if (origin !== `http://${host}`) {
+        response.writeHead(403).end();
+        return;
+      }
+      void stopContainer(stop[1]).then(status => response.writeHead(status).end());
       return;
     }
     if (request.method === 'GET' && request.url === HISTORY_PATH) {

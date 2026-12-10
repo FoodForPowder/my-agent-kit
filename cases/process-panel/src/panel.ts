@@ -1,7 +1,11 @@
-import { HISTORY_PATH, SNAPSHOT_PATH, type ContainerState, type History, type PublishedPort, type Snapshot } from './api.ts';
+import {
+  containerStopPath, HISTORY_PATH, SNAPSHOT_PATH, type Container, type ContainerState, type History,
+  type PublishedPort, type Snapshot,
+} from './api.ts';
 
 const portSearch = document.querySelector<HTMLInputElement>('#port-search')!;
 const status = document.querySelector<HTMLElement>('#status')!;
+const stopError = document.querySelector<HTMLElement>('#stop-error')!;
 const scrollArea = document.querySelector<HTMLElement>('#table-area')!;
 const table = document.querySelector<HTMLTableElement>('#containers')!;
 const numbers = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 });
@@ -22,6 +26,34 @@ const states: Record<ContainerState, string> = {
 };
 let snapshot: Snapshot | undefined;
 let collectorConnected = false;
+const requestedStops = new Set<string>();
+
+function isStopping(id: string): boolean {
+  return requestedStops.has(id) || snapshot?.stoppingContainerIds.includes(id) === true;
+}
+
+function canStop(id: string): boolean {
+  return collectorConnected && snapshot?.dockerAvailable === true && !isStopping(id);
+}
+
+async function stop(container: Container) {
+  const { id, name } = container;
+  if (!canStop(id)) return;
+  requestedStops.add(id);
+  stopError.hidden = true;
+  stopError.textContent = '';
+  render();
+  try {
+    const response = await fetch(containerStopPath(id), { method: 'POST' });
+    if (!response.ok && response.status !== 409) throw new Error('Stop was not confirmed');
+  } catch {
+    stopError.hidden = false;
+    stopError.textContent = `Не удалось подтвердить остановку контейнера «${name}».`;
+  } finally {
+    requestedStops.delete(id);
+    render();
+  }
+}
 
 function publishedPort(port: PublishedPort): string {
   const address = port.address.includes(':') ? `[${port.address}]` : port.address;
@@ -55,6 +87,8 @@ function render() {
     groups.get(project)!.push(item);
   }
 
+  const focusedId = document.activeElement?.getAttribute('data-stop-id');
+  let restoreFocus: HTMLButtonElement | undefined;
   const bodies: HTMLTableSectionElement[] = [];
   const projects = [...groups.keys()].sort((first, second) => {
     if (first === null) return 1;
@@ -68,7 +102,7 @@ function render() {
     body.classList.toggle('without-project', project === null);
     const heading = document.createElement('th');
     heading.scope = 'rowgroup';
-    heading.colSpan = 5;
+    heading.colSpan = table.tHead!.rows[0].cells.length;
     heading.textContent = label;
     body.insertRow().append(heading);
 
@@ -83,8 +117,9 @@ function render() {
 
       const state = document.createElement('span');
       state.className = 'state';
-      state.dataset.state = container.state;
-      state.textContent = states[container.state];
+      const stopping = isStopping(container.id);
+      state.dataset.state = stopping ? 'stopping' : container.state;
+      state.textContent = stopping ? 'Останавливается' : states[container.state];
       row.insertCell().append(state);
 
       const ports = row.insertCell();
@@ -98,10 +133,22 @@ function render() {
 
       row.insertCell().textContent = measurement(collectorConnected ? resources?.cpuPercent : null, '%');
       row.insertCell().textContent = measurement(collectorConnected ? resources?.memoryMiB : null, 'МиБ');
+
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'stop-button';
+      button.dataset.stopId = container.id;
+      button.textContent = 'Остановить';
+      button.setAttribute('aria-label', `Остановить ${container.name}`);
+      button.disabled = !canStop(container.id);
+      button.addEventListener('click', () => void stop(container));
+      row.insertCell().append(button);
+      if (focusedId === container.id && !button.disabled) restoreFocus = button;
     }
     bodies.push(body);
   }
   table.replaceChildren(table.tHead!, ...bodies);
+  restoreFocus?.focus({ preventScroll: true });
 }
 
 function renderHistory(history: History) {

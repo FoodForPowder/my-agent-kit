@@ -23,6 +23,7 @@
       <input id="port-search" type="search" inputmode="numeric" autocomplete="off" placeholder="8080">
     </div>
     <p id="status" role="status">Docker недоступен</p>
+    <p id="stop-error" class="notice" role="alert" hidden></p>
     <div id="table-area" class="table-area" tabindex="0" aria-label="Активные контейнеры" role="region" hidden>
       <table id="containers" aria-label="Активные контейнеры">
         <thead>
@@ -32,6 +33,7 @@
             <th scope="col">Опубликованные порты</th>
             <th scope="col">CPU</th>
             <th scope="col">Память</th>
+            <th scope="col">Действие</th>
           </tr>
         </thead>
       </table>
