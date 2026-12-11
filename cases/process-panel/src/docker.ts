@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { ACTIVE_STATES, type Container, type ContainerState, type PublishedPort, type Resources } from './api.ts';
 
@@ -13,10 +14,45 @@ interface DockerCommand {
   env?: NodeJS.ProcessEnv;
 }
 
+export interface DockerEvent {
+  type: string;
+  action: string;
+  actorId: string;
+  timeNano: bigint;
+  key: string;
+  attributes: Record<string, string>;
+}
+
+export function eventTimestamp(nanos: bigint): string {
+  return `${nanos / 1_000_000_000n}.${String(nanos % 1_000_000_000n).padStart(9, '0')}`;
+}
+
+function parseEvent(line: string): DockerEvent {
+  const { Type, Action, Actor, timeNano } = JSON.parse(line, (key, value, context?: { source: string }) =>
+    key === 'timeNano' ? BigInt(context?.source ?? value) : value);
+  if (typeof timeNano !== 'bigint') throw new Error('Docker event has no precise timestamp');
+  const actorId = Actor?.ID ?? '';
+  return { type: Type, action: Action, actorId, timeNano,
+    key: JSON.stringify([Type, Action, actorId]), attributes: Actor?.Attributes ?? {} };
+}
+
+export interface ObservedContainer {
+  container: Container;
+  startedAt: bigint | null;
+}
+
+function inspectTimestamp(value: string | undefined): bigint | null {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/.exec(value ?? '');
+  if (!match) return null;
+  const milliseconds = Date.parse(`${match[1]}Z`);
+  if (!Number.isFinite(milliseconds) || milliseconds <= 0) return null;
+  return BigInt(milliseconds) * 1_000_000n + BigInt((match[2] ?? '').padEnd(9, '0'));
+}
+
 interface Inspection {
   Id: string;
   Name: string;
-  State: { Status: string };
+  State: { Status: string; StartedAt?: string };
   Config: { Labels: Record<string, string> | null };
   NetworkSettings: { Ports: Record<string, { HostIp: string; HostPort: string }[] | null> | null };
 }
@@ -64,10 +100,10 @@ export async function openDocker(
   signal: AbortSignal,
   command: DockerCommand = { executable: 'docker', args: [] },
 ) {
-  const options = { env: command.env, windowsHide: true, signal };
-  async function run(args: string[], timeout = 10_000) {
+  const options = { env: command.env, windowsHide: true };
+  async function run(args: string[], timeout = 10_000, commandSignal = signal) {
     const { stdout } = await exec(command.executable, [...command.args, ...args], {
-      ...options, timeout, maxBuffer: 8 * 1024 * 1024,
+      ...options, signal: commandSignal, timeout, maxBuffer: 8 * 1024 * 1024,
     });
     return stdout;
   }
@@ -76,10 +112,12 @@ export async function openDocker(
     '--format', '{{.Endpoints.docker.Host}}'])).trim();
   if (endpoint !== LOCAL_ENDPOINT) throw new Error(`Docker context ${CONTEXT} must use ${LOCAL_ENDPOINT}`);
   const host = ['--host', endpoint];
-  const runLocal = (args: string[], timeout?: number) => run([...host, ...args], timeout);
+  const runLocal = (args: string[], timeout?: number, commandSignal?: AbortSignal) =>
+    run([...host, ...args], timeout, commandSignal);
 
-  async function inspect(ids: string[]): Promise<Inspection[]> {
-    const output = await runLocal(['inspect', '--type', 'container', ...ids]).catch((error: unknown) => {
+  async function inspect(ids: string[], commandSignal?: AbortSignal): Promise<Inspection[]> {
+    const args = ['inspect', '--type', 'container', ...ids];
+    const output = await runLocal(args, undefined, commandSignal).catch((error: unknown) => {
       // Docker returns successful inspections even when a listed container disappears.
       if (missingContainers(error)) return error.stdout;
       throw error;
@@ -88,10 +126,10 @@ export async function openDocker(
   }
 
   return {
-    async list(): Promise<Container[]> {
+    async list(): Promise<ObservedContainer[]> {
       const ids = (await runLocal(['container', 'ls', '--all', '--no-trunc', '--format', '{{.ID}}',
         ...ACTIVE_STATES.flatMap(state => ['--filter', `status=${state}`])])).trim();
-      const containers: Container[] = [];
+      const containers: ObservedContainer[] = [];
       const activeIds = ids ? ids.split(/\r?\n/) : [];
       // Keep each inspect command below the Windows command line limit.
       for (let offset = 0; offset < activeIds.length; offset += 100) {
@@ -100,15 +138,27 @@ export async function openDocker(
           const state = inspection.State.Status;
           if (!isActive(state)) continue;
           containers.push({
-            id: inspection.Id,
-            name: inspection.Name.replace(/^\//, ''),
-            project: inspection.Config.Labels?.['com.docker.compose.project'] || null,
-            state,
-            ports: publishedPorts(inspection),
+            startedAt: inspectTimestamp(inspection.State.StartedAt),
+            container: {
+              id: inspection.Id,
+              name: inspection.Name.replace(/^\//, ''),
+              project: inspection.Config.Labels?.['com.docker.compose.project'] || null,
+              state,
+              ports: publishedPorts(inspection),
+            },
           });
         }
       }
       return containers;
+    },
+
+    async stop(id: string, operationSignal: AbortSignal): Promise<boolean> {
+      const [target] = await inspect([id], operationSignal);
+      // Docker can resolve a missing ID as a name. Check the inspected identity.
+      if (target?.Id !== id || !isActive(target.State.Status)) return false;
+      // The stop timeout belongs to Docker and can be longer than the observation timeout.
+      await runLocal(['container', 'stop', id], 0, operationSignal);
+      return true;
     },
 
     async stats(): Promise<Map<string, Resources>> {
@@ -125,12 +175,21 @@ export async function openDocker(
       await runLocal(['version', '--format', '{{.Server.Version}}'], 4_000);
     },
 
-    async watch(since: string, refresh: () => void): Promise<void> {
-      const events = spawn(command.executable, [...command.args, ...host, 'events', '--since', since,
-        '--filter', 'type=container', '--filter', 'type=network', '--format', 'json'],
-      { ...options, stdio: ['ignore', 'pipe', 'ignore'] });
-      events.stdout.on('data', refresh);
-      await once(events, 'close');
+    async replay(since: string, until: string): Promise<DockerEvent[]> {
+      const output = (await runLocal(['events', '--since', since, '--until', until, '--format', 'json'])).trim();
+      return output ? output.split(/\r?\n/).map(parseEvent) : [];
+    },
+
+    async watch(since: string, receive: (event: DockerEvent) => void): Promise<void> {
+      const events = spawn(command.executable, [...command.args, ...host, 'events', '--since', since, '--format', 'json'],
+      { ...options, signal, stdio: ['ignore', 'pipe', 'ignore'] });
+      const lines = createInterface({ input: events.stdout, crlfDelay: Infinity });
+      await Promise.all([once(events, 'close'), (async () => {
+        for await (const line of lines) {
+          if (signal.aborted) break;
+          receive(parseEvent(line));
+        }
+      })()]);
     },
   };
 }

@@ -1,5 +1,8 @@
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdir } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { request } from 'node:http';
 import { getRawAsset } from 'node:sea';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -53,8 +56,13 @@ async function main() {
       await control('POST', SHUTDOWN_PATH);
       break;
     case 'serve': {
-      const collector = await startCollector({ assets: {
-        '/': asset('index.html', 'text/html; charset=utf-8'),
+      const appData = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
+      const dataDirectory = join(appData, 'Process Panel');
+      await mkdir(dataDirectory, { recursive: true });
+      const page = asset('index.html', 'text/html; charset=utf-8');
+      const collector = await startCollector({ historyPath: join(dataDirectory, 'history.sqlite'), assets: {
+        '/': page,
+        '/history': page,
         '/panel.js': asset('panel.js', 'text/javascript; charset=utf-8'),
         '/panel.css': asset('panel.css', 'text/css; charset=utf-8'),
       } });

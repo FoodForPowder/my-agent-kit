@@ -11,15 +11,19 @@
   <header>
     <div class="shell">
       <p class="product">Панель мониторинга проектов</p>
-      <nav aria-label="Разделы панели"><a href="/" aria-current="page">Контейнеры</a></nav>
+      <nav aria-label="Разделы панели">
+        <a href="/" aria-current="page">Контейнеры</a>
+        <a href="/history">История</a>
+      </nav>
     </div>
   </header>
-  <main class="shell" aria-label="Контейнеры">
+  <main id="container-page" class="shell" aria-label="Контейнеры">
     <div class="search">
       <label for="port-search">Порт компьютера</label>
       <input id="port-search" type="search" inputmode="numeric" autocomplete="off" placeholder="8080">
     </div>
     <p id="status" role="status">Docker недоступен</p>
+    <p id="stop-error" class="notice" role="alert" hidden></p>
     <div id="table-area" class="table-area" tabindex="0" aria-label="Активные контейнеры" role="region" hidden>
       <table id="containers" aria-label="Активные контейнеры">
         <thead>
@@ -29,8 +33,32 @@
             <th scope="col">Опубликованные порты</th>
             <th scope="col">CPU</th>
             <th scope="col">Память</th>
+            <th scope="col">Действие</th>
           </tr>
         </thead>
+      </table>
+    </div>
+  </main>
+  <main id="history-page" class="shell" aria-label="История запусков" hidden>
+    <p id="history-connection" class="notice" role="status" hidden></p>
+    <section id="history-gaps" class="notice" aria-labelledby="history-gaps-title" hidden>
+      <h2 id="history-gaps-title">Пробелы в истории</h2>
+      <p>Если события потеряны, время старта завершившегося запуска может остаться неизвестным.</p>
+      <ul></ul>
+    </section>
+    <p id="history-status" class="notice" role="status">Загружаем историю</p>
+    <div id="history-table-area" class="table-area" tabindex="0" aria-label="Завершившиеся запуски" role="region" hidden>
+      <table id="history-runs" aria-label="Завершившиеся запуски">
+        <thead>
+          <tr>
+            <th scope="col">Проект</th>
+            <th scope="col">Контейнер</th>
+            <th scope="col">Старт</th>
+            <th scope="col">Завершение</th>
+            <th scope="col">Результат</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
       </table>
     </div>
   </main>
